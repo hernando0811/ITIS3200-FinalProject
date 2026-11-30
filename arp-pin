@@ -1,1 +1,129 @@
+#!/usr/bin/env bash
+# =============================================================================
+# arp-pin - lab ARP-spoofing hardening, Group 13
+#
+# When the target host connects to the LAB network, automatically:
+#   1. Pin the router's known-good MAC as a PERMANENT ARP entry on this host
+#   2. SSH to the lab router and pin THIS host's MAC on the router (return path)
+#   3. Probe the gateway and raise an alert if any other MAC claims its IP
+#
+# Usage:  arp-pin pin   <iface>   # run automatically when the link comes up
+#         arp-pin unpin <iface>   # run automatically when the link goes down
+#         arp-pin status
+# =============================================================================
+set -euo pipefail
+
+ACTION="${1:-}"
+IFACE="${2:-}"
+CONF=/etc/arp-pin/arp-pin.conf
+STATE_DIR=/run/arp-pin           # tmpfs, cleared on reboot
+PROBES=5
+
+log() { logger -t arp-pin -p "${2:-user.notice}" -- "$1"; echo "arp-pin: $1" >&2; }
+usage() { echo "usage: $0 pin <iface> | unpin <iface> | status" >&2; exit 2; }
+
+[[ $EUID -eq 0 ]] || { echo "arp-pin must run as root" >&2; exit 1; }
+
+# ---- load config (sourced as root, so it must be root-owned, not writable by others)
+[[ -f "$CONF" ]] || { log "Missing $CONF" user.err; exit 1; }
+if [[ "$(stat -c '%u' "$CONF")" != "0" || -n "$(find "$CONF" -perm /022)" ]]; then
+    log "Refusing $CONF: must be owned by root and not group/world-writable" user.err
+    exit 1
+fi
+# shellcheck source=/dev/null
+source "$CONF"
+: "${GATEWAY_IP:?set GATEWAY_IP in $CONF}"
+: "${GATEWAY_MAC:?set GATEWAY_MAC in $CONF}"
+GATEWAY_MAC="${GATEWAY_MAC,,}"
+ROUTER_SSH_USER="${ROUTER_SSH_USER:-root}"
+ROUTER_SSH_KEY="${ROUTER_SSH_KEY:-/root/.ssh/arp_pin_router}"
+ROUTER_LAN_IF="${ROUTER_LAN_IF:-br-lan}"
+
+# -----------------------------------------------------------------------------
+# Step 3 (detection): ask the gateway IP for its MAC a few times and alert if
+# anyone other than the real router answers. The pin protects us either way.
+# -----------------------------------------------------------------------------
+probe_gateway() {
+    local macs m
+    macs="$(arping -c "$PROBES" -w $((PROBES + 2)) -I "$IFACE" "$GATEWAY_IP" 2>/dev/null \
+            | grep -oiE '([0-9a-f]{2}:){5}[0-9a-f]{2}' | tr 'A-F' 'a-f' | sort -u || true)"
+
+    if [[ -z "$macs" ]]; then
+        log "Gateway $GATEWAY_IP did not answer ARP probes (pin applied anyway)" user.warning
+        return 0
+    fi
+    for m in $macs; do
+        if [[ "$m" != "$GATEWAY_MAC" ]]; then
+            log "ALERT: $m is claiming to be gateway $GATEWAY_IP (real router is $GATEWAY_MAC) - ARP spoofing attempt blocked by pin" user.crit
+        fi
+    done
+}
+
+# -----------------------------------------------------------------------------
+# Step 2: pin this host on the router so the router -> host direction is safe too
+# -----------------------------------------------------------------------------
+push_to_router() {
+    local myip mymac
+    myip="$(ip -4 -o addr show dev "$IFACE" | awk '{print $4}' | cut -d/ -f1 | head -n1)"
+    mymac="$(cat "/sys/class/net/$IFACE/address")"
+
+    if ssh -i "$ROUTER_SSH_KEY" \
+           -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
+           "$ROUTER_SSH_USER@$GATEWAY_IP" \
+           "ip neigh replace $myip lladdr $mymac dev $ROUTER_LAN_IF nud permanent"; then
+        log "Router $GATEWAY_IP now pins $myip -> $mymac"
+    else
+        log "Could not push pin to router $GATEWAY_IP (SSH failed) - host-side pin still active" user.warning
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Step 1: pin the gateway on this host - only on the lab network
+# -----------------------------------------------------------------------------
+pin() {
+    local gw
+    gw="$(ip -4 route show default dev "$IFACE" | awk '{print $3; exit}')"
+
+    if [[ "$gw" != "$GATEWAY_IP" ]]; then
+        log "Gateway on $IFACE is '${gw:-none}', not the lab gateway $GATEWAY_IP - doing nothing"
+        return 0
+    fi
+
+    ip neigh replace "$GATEWAY_IP" lladdr "$GATEWAY_MAC" dev "$IFACE" nud permanent
+    mkdir -p "$STATE_DIR"
+    echo "$GATEWAY_IP" > "$STATE_DIR/$IFACE"
+    log "Pinned gateway $GATEWAY_IP -> $GATEWAY_MAC on $IFACE"
+
+    push_to_router
+    probe_gateway
+}
+
+unpin() {
+    local f="$STATE_DIR/$IFACE"
+    [[ -f "$f" ]] || return 0
+    ip neigh del "$(cat "$f")" dev "$IFACE" 2>/dev/null || true
+    rm -f "$f"
+    log "Removed gateway pin on $IFACE (link down)"
+}
+
+status() {
+    local f found=0
+    for f in "$STATE_DIR"/*; do
+        [[ -f "$f" ]] || continue
+        found=1
+        echo "$(basename "$f"): $(ip neigh show "$(cat "$f")" dev "$(basename "$f")")"
+    done
+    (( found )) || echo "Nothing pinned"
+}
+
+case "$ACTION" in
+    pin|unpin)
+        [[ -n "$IFACE" ]] || usage
+        [[ "$IFACE" == "lo" ]] && exit 0
+        [[ -e "/sys/class/net/$IFACE" ]] || { log "No such interface: $IFACE" user.warning; exit 1; }
+        "$ACTION"
+        ;;
+    status) status ;;
+    *) usage ;;
+esac
 
